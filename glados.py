@@ -1,25 +1,20 @@
-import hashlib
 import os
 import sys
+import time
 from typing import Any
 
 import requests
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
 
 
-API_BASE = "https://glados.cloud/api"
-CHECKIN_URL = f"{API_BASE}/user/checkin"
-CHALLENGE_URL = f"{API_BASE}/user/checkin/challenge"
-STATUS_URL = f"{API_BASE}/user/status"
+CHECKIN_PAGE = "https://glados.cloud/console/checkin"
 PUSHPLUS_URL = "https://www.pushplus.plus/send"
-COMMON_HEADERS = {
-    "referer": "https://glados.cloud/console/checkin",
-    "origin": "https://glados.cloud",
-    "user-agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/122.0.0.0 Safari/537.36"
-    ),
-}
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/122.0.0.0 Safari/537.36"
+)
 
 
 def read_cookies() -> list[str]:
@@ -31,12 +26,20 @@ def read_cookies() -> list[str]:
     return cookies
 
 
-def response_json(response: requests.Response) -> dict[str, Any]:
-    try:
-        value = response.json()
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
+def browser_cookies(cookie_header: str) -> list[dict[str, Any]]:
+    """Convert a Cookie header into cookies for glados.cloud."""
+    result: list[dict[str, Any]] = []
+    for part in cookie_header.split(";"):
+        name, separator, value = part.strip().partition("=")
+        if separator and name and value:
+            result.append({
+                "name": name,
+                "value": value,
+                "domain": "glados.cloud",
+                "path": "/",
+                "secure": True,
+            })
+    return result
 
 
 def push_message(token: str, title: str, content: str) -> None:
@@ -52,54 +55,63 @@ def push_message(token: str, title: str, content: str) -> None:
         print(f"PushPlus 推送失败：{error}")
 
 
-def check_account(index: int, cookie: str, session: requests.Session) -> tuple[bool, str]:
-    headers = {
-        **COMMON_HEADERS,
-        "cookie": cookie,
-        "content-type": "application/json;charset=UTF-8",
-    }
+def find_checkin_button(page: Any) -> tuple[Any | None, str]:
+    buttons = page.locator("button")
+    for index in range(buttons.count()):
+        button = buttons.nth(index)
+        try:
+            text = " ".join(button.inner_text(timeout=1000).split())
+        except PlaywrightTimeoutError:
+            continue
+        compact = text.lower().replace(" ", "")
+        if "donefortoday" in compact or "今日已签到" in text or "已完成" in text:
+            return button, "done"
+        if "checkin" in compact or "签到" in text:
+            return button, "checkin"
+    return None, "missing"
+
+
+def check_account(index: int, cookie: str, playwright: Any) -> tuple[bool, str]:
+    parsed_cookies = browser_cookies(cookie)
+    if not parsed_cookies:
+        return False, f"账号{index} Cookie 格式为空或无法解析"
+
+    browser = None
+    context = None
     try:
-        challenge = session.get(CHALLENGE_URL, headers=headers, timeout=20)
-    except requests.RequestException as error:
-        return False, f"账号{index} 获取签到挑战失败：{error}"
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(user_agent=USER_AGENT, locale="en-US")
+        context.add_cookies(parsed_cookies)
+        page = context.new_page()
+        page.goto(CHECKIN_PAGE, wait_until="domcontentloaded", timeout=45_000)
 
-    challenge_body = response_json(challenge)
-    nonce = challenge_body.get("nonce")
-    if challenge_body.get("code") not in (None, 0, "0") or not nonce:
-        message = challenge_body.get("message", f"HTTP {challenge.status_code}")
-        return False, f"账号{index} 获取签到挑战失败：{message}"
-    if challenge_body.get("turnstile"):
-        return False, f"账号{index} 需要 Cloudflare Turnstile 验证，GitHub Actions 无法自动完成"
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            button, state = find_checkin_button(page)
+            if state == "done":
+                return True, f"账号{index} 今日已经签到"
+            if state == "checkin" and button is not None:
+                if button.is_enabled():
+                    button.click(timeout=10_000)
+                    done_deadline = time.monotonic() + 20
+                    while time.monotonic() < done_deadline:
+                        page.wait_for_timeout(1000)
+                        _, after_state = find_checkin_button(page)
+                        if after_state == "done":
+                            return True, f"账号{index} 签到成功"
+                    return False, f"账号{index} 点击签到后没有显示完成状态"
+            page.wait_for_timeout(1000)
 
-    proof = hashlib.sha256(f"{nonce}.glados-observe-v1".encode()).hexdigest()
-    payload = {
-        "token": "glados.cloud",
-        "nonce": nonce,
-        "proof": proof,
-        "tsState": "off",
-    }
-    try:
-        checkin = session.post(CHECKIN_URL, headers=headers, json=payload, timeout=20)
-        state = session.get(STATUS_URL, headers={**COMMON_HEADERS, "cookie": cookie}, timeout=20)
-    except requests.RequestException as error:
-        return False, f"账号{index} 请求失败：{error}"
-
-    state_body = response_json(state)
-    data = state_body.get("data")
-    if not isinstance(data, dict):
-        message = state_body.get("message", f"HTTP {state.status_code}")
-        return False, f"账号{index} Cookie 无效或已过期：{message}"
-
-    email = str(data.get("email") or f"账号{index}")
-    left_days = str(data.get("leftDays", "未知")).split(".")[0]
-    checkin_body = response_json(checkin)
-    message = checkin_body.get("message")
-    if message is None:
-        message = f"签到接口返回异常（HTTP {checkin.status_code}）"
-    result = f"{email}----结果--{message}----剩余({left_days})天"
-    if checkin_body.get("code") not in (None, 0, "0"):
-        return False, f"{email}----签到失败--{message}----剩余({left_days})天"
-    return True, result
+        return False, f"账号{index} 未通过网页验证，可能需要人工完成 Cloudflare Turnstile"
+    except PlaywrightTimeoutError as error:
+        return False, f"账号{index} 网页加载或操作超时：{error}"
+    except Exception as error:
+        return False, f"账号{index} 浏览器签到失败：{error}"
+    finally:
+        if context is not None:
+            context.close()
+        if browser is not None:
+            browser.close()
 
 
 def main() -> int:
@@ -110,26 +122,21 @@ def main() -> int:
 
     pushplus_token = os.getenv("PUSHPLUS_TOKEN", "").strip()
     results: list[str] = []
-    successful_accounts = 0
-    failed_accounts = 0
+    success_count = 0
 
-    with requests.Session() as session:
+    with sync_playwright() as playwright:
         for index, cookie in enumerate(cookies, start=1):
-            ok, result = check_account(index, cookie, session)
+            ok, result = check_account(index, cookie, playwright)
             print(result)
             results.append(result)
             if ok:
-                successful_accounts += 1
+                success_count += 1
             else:
-                failed_accounts += 1
                 push_message(pushplus_token, f"GLaDOS 账号{index}签到失败", result)
 
     if pushplus_token and results:
         push_message(pushplus_token, "GLaDOS 签到结果", "\n".join(results))
-
-    # One bad Cookie must not prevent the other accounts from being checked.
-    # Fail the job only when no account completed successfully.
-    return 1 if successful_accounts == 0 or failed_accounts == len(cookies) else 0
+    return 0 if success_count else 1
 
 
 if __name__ == "__main__":
