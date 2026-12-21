@@ -118,6 +118,7 @@ def render_turnstile(page: Any, sitekey: str, nonce: str) -> bool:
                             script.onload = resolve;
                             script.onerror = reject;
                             document.head.appendChild(script);
+                            setTimeout(() => reject(new Error('Turnstile script load timeout')), 15000);
                         });
                     }
                     let host = document.getElementById('codex-turnstile-host');
