@@ -103,7 +103,61 @@ def click_turnstile(page: Any) -> bool:
     return False
 
 
+def render_turnstile(page: Any, sitekey: str, nonce: str) -> bool:
+    """Render the same explicit Turnstile widget used by GLaDOS."""
+    try:
+        return bool(
+            page.evaluate(
+                """
+                async ({sitekey, nonce}) => {
+                    if (!window.turnstile) {
+                        await new Promise((resolve, reject) => {
+                            const script = document.createElement('script');
+                            script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                            script.async = true;
+                            script.onload = resolve;
+                            script.onerror = reject;
+                            document.head.appendChild(script);
+                        });
+                    }
+                    let host = document.getElementById('codex-turnstile-host');
+                    if (!host) {
+                        host = document.createElement('div');
+                        host.id = 'codex-turnstile-host';
+                        host.style.minHeight = '65px';
+                        document.body.appendChild(host);
+                    }
+                    if (window.__codexTurnstileToken) return true;
+                    if (window.__codexTurnstileWidget !== undefined) {
+                        window.turnstile.remove(window.__codexTurnstileWidget);
+                    }
+                    window.__codexTurnstileToken = '';
+                    window.__codexTurnstileWidget = window.turnstile.render(host, {
+                        sitekey,
+                        action: 'checkin',
+                        cData: nonce,
+                        appearance: 'always',
+                        callback: (token) => { window.__codexTurnstileToken = token; },
+                        'expired-callback': () => { window.__codexTurnstileToken = ''; },
+                        'error-callback': () => { window.__codexTurnstileToken = ''; }
+                    });
+                    return true;
+                }
+                """,
+                {"sitekey": sitekey, "nonce": nonce},
+            )
+        )
+    except Exception as error:
+        print(f"Turnstile 渲染失败：{error}")
+        return False
+
 def turnstile_token(page: Any) -> str:
+    try:
+        token = page.evaluate("window.__codexTurnstileToken || ''")
+        if token:
+            return str(token)
+    except Exception:
+        pass
     selectors = (
         'input[name="cf-turnstile-response"]',
         'textarea[name="cf-turnstile-response"]',
@@ -204,6 +258,11 @@ def check_account(index: int, cookie: str, playwright: Any) -> tuple[bool, str]:
                     current = None
 
             if current and current.get("turnstile"):
+                render_turnstile(
+                    page,
+                    str(current["turnstile"]),
+                    str(current["nonce"]),
+                )
                 token = turnstile_token(page)
                 if not token and time.monotonic() - clicked_at > 1:
                     if click_turnstile(page):
