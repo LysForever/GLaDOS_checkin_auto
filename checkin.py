@@ -178,10 +178,22 @@ def check_account(index: int, cookie: str, playwright: Any) -> tuple[bool, str]:
         end = time.monotonic() + CHECKIN_DEADLINE_SECONDS
         current: dict[str, Any] | None = None
         clicked_at = 0.0
+        checkin_clicked = False
         while time.monotonic() < end:
             button, state = find_checkin_button(page)
             if state == "done":
                 return True, f"账号{index} 今日已经签到"
+
+            # The site only mounts its Turnstile widget after the page button
+            # is clicked. Do this once before polling the challenge token.
+            if state == "checkin" and button is not None and not checkin_clicked:
+                try:
+                    if button.is_enabled():
+                        button.click(timeout=1500)
+                        checkin_clicked = True
+                        page.wait_for_timeout(1000)
+                except PlaywrightTimeoutError:
+                    pass
 
             if current is None or time.monotonic() - float(current.get("_loaded_at", 0)) > 120:
                 try:
