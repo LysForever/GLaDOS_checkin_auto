@@ -236,6 +236,7 @@ def check_account(index: int, cookie: str, playwright: Any) -> tuple[bool, str]:
         current: dict[str, Any] | None = None
         clicked_at = 0.0
         checkin_clicked = False
+        rendered_nonce = ""
         while time.monotonic() < end:
             button, state = find_checkin_button(page)
             if state == "done":
@@ -261,11 +262,10 @@ def check_account(index: int, cookie: str, playwright: Any) -> tuple[bool, str]:
                     current = None
 
             if current and current.get("turnstile"):
-                render_turnstile(
-                    page,
-                    str(current["turnstile"]),
-                    str(current["nonce"]),
-                )
+                nonce = str(current["nonce"])
+                if rendered_nonce != nonce:
+                    render_turnstile(page, str(current["turnstile"]), nonce)
+                    rendered_nonce = nonce
                 token = turnstile_token(page)
                 if not token and time.monotonic() - clicked_at > 1:
                     if click_turnstile(page):
