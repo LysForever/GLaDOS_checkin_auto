@@ -1,42 +1,125 @@
-import requests,json,os
-# -------------------------------------------------------------------------------------------
-# github workflows
-# -------------------------------------------------------------------------------------------
-if __name__ == '__main__':
-# pushplus秘钥 申请地址 http://www.pushplus.plus
-    sckey = os.environ.get("PUSHPLUS_TOKEN", "")
-# 推送内容
-    sendContent = ''
-# glados账号cookie 直接使用数组 如果使用环境变量需要字符串分割一下
-    cookies = os.environ.get("GLADOS_COOKIE", []).split("&")
-    if cookies[0] == "":
-        print('未获取到COOKIE变量') 
-        cookies = []
-        exit(0)
-    url= "https://glados.rocks/api/user/checkin"
-    url2= "https://glados.rocks/api/user/status"
-    referer = 'https://glados.rocks/console/checkin'
-    origin = "https://glados.rocks"
-    useragent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/102.0.0.0 Safari/537.36"
-    payload={
-        'token': 'glados.one'
+import os
+import sys
+from typing import Any
+
+import requests
+
+
+CHECKIN_URL = "https://glados.rocks/api/user/checkin"
+STATUS_URL = "https://glados.rocks/api/user/status"
+PUSHPLUS_URL = "https://www.pushplus.plus/send"
+COMMON_HEADERS = {
+    "referer": "https://glados.rocks/console/checkin",
+    "origin": "https://glados.rocks",
+    "user-agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/122.0.0.0 Safari/537.36"
+    ),
+}
+
+
+def read_cookies() -> list[str]:
+    """Read full Cookie headers separated by '&' or a line break."""
+    raw = os.getenv("GLADOS_COOKIE", "")
+    cookies: list[str] = []
+    for item in raw.replace("\r", "\n").split("&"):
+        cookies.extend(part.strip() for part in item.split("\n") if part.strip())
+    return cookies
+
+
+def response_json(response: requests.Response) -> dict[str, Any]:
+    try:
+        value = response.json()
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def push_message(token: str, title: str, content: str) -> None:
+    if not token:
+        return
+    try:
+        requests.get(
+            PUSHPLUS_URL,
+            params={"token": token, "title": title, "content": content},
+            timeout=15,
+        )
+    except requests.RequestException as error:
+        print(f"PushPlus 推送失败：{error}")
+
+
+def check_account(index: int, cookie: str, session: requests.Session) -> tuple[bool, str]:
+    headers = {
+        **COMMON_HEADERS,
+        "cookie": cookie,
+        "content-type": "application/json;charset=UTF-8",
     }
-    for cookie in cookies:
-        checkin = requests.post(url,headers={'cookie': cookie ,'referer': referer,'origin':origin,'user-agent':useragent,'content-type':'application/json;charset=UTF-8'},data=json.dumps(payload))
-        state =  requests.get(url2,headers={'cookie': cookie ,'referer': referer,'origin':origin,'user-agent':useragent})
-    #--------------------------------------------------------------------------------------------------------#  
-        time = state.json()['data']['leftDays']
-        time = time.split('.')[0]
-        email = state.json()['data']['email']
-        if 'message' in checkin.text:
-            mess = checkin.json()['message']
-            print(email+'----结果--'+mess+'----剩余('+time+')天')  # 日志输出
-            sendContent += email+'----'+mess+'----剩余('+time+')天\n'
-        else:
-            requests.get('http://www.pushplus.plus/send?token=' + sckey + '&content='+email+'cookie已失效')
-            print('cookie已失效')  # 日志输出
-     #--------------------------------------------------------------------------------------------------------#   
-    if sckey != "":
-         requests.get('http://www.pushplus.plus/send?token=' + sckey + '&title='+email+'签到成功'+'&content='+sendContent)
+    try:
+        checkin = session.post(
+            CHECKIN_URL,
+            headers=headers,
+            json={"token": "glados.one"},
+            timeout=20,
+        )
+        state = session.get(
+            STATUS_URL,
+            headers={**COMMON_HEADERS, "cookie": cookie},
+            timeout=20,
+        )
+    except requests.RequestException as error:
+        return False, f"账号{index} 请求失败：{error}"
+
+    state_body = response_json(state)
+    data = state_body.get("data")
+    if not isinstance(data, dict):
+        message = state_body.get("message", f"HTTP {state.status_code}")
+        return False, f"账号{index} Cookie 无效或已过期：{message}"
+
+    email = str(data.get("email") or f"账号{index}")
+    left_days = str(data.get("leftDays", "未知")).split(".")[0]
+    checkin_body = response_json(checkin)
+    message = checkin_body.get("message")
+    if message is None:
+        message = f"签到接口返回异常（HTTP {checkin.status_code}）"
+    checkin_code = checkin_body.get("code")
+    result = f"{email}----结果--{message}----剩余({left_days})天"
+    if checkin_code not in (None, 0, "0"):
+        return False, f"{email}----签到失败--{message}----剩余({left_days})天"
+    return True, result
 
 
+def main() -> int:
+    cookies = read_cookies()
+    if not cookies:
+        print("未获取到 COOKIE 变量 GLADOS_COOKIE")
+        return 1
+
+    pushplus_token = os.getenv("PUSHPLUS_TOKEN", "").strip()
+    results: list[str] = []
+    valid_accounts = 0
+    failed_accounts = 0
+
+    with requests.Session() as session:
+        for index, cookie in enumerate(cookies, start=1):
+            ok, result = check_account(index, cookie, session)
+            print(result)
+            results.append(result)
+            if ok:
+                valid_accounts += 1
+            else:
+                failed_accounts += 1
+                push_message(pushplus_token, f"GLaDOS 账号{index}签到失败", result)
+
+    if pushplus_token and results:
+        push_message(pushplus_token, "GLaDOS 签到结果", "\n".join(results))
+
+    # One bad Cookie must not prevent the other accounts from being checked.
+    # Fail the job only when no account completed successfully.
+    if valid_accounts == 0 or failed_accounts == len(cookies):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
