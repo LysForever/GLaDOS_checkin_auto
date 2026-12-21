@@ -127,10 +127,12 @@ def render_turnstile(page: Any, sitekey: str, nonce: str) -> bool:
                         host.style.minHeight = '65px';
                         document.body.appendChild(host);
                     }
-                    if (window.__codexTurnstileToken) return true;
+                    if (window.__codexTurnstileNonce === nonce &&
+                        window.__codexTurnstileWidget !== undefined) return true;
                     if (window.__codexTurnstileWidget !== undefined) {
                         window.turnstile.remove(window.__codexTurnstileWidget);
                     }
+                    window.__codexTurnstileNonce = nonce;
                     window.__codexTurnstileToken = '';
                     window.__codexTurnstileWidget = window.turnstile.render(host, {
                         sitekey,
